@@ -836,18 +836,20 @@ void EditorWindow::requestRender(bool trackProgress) {
     if (renderInFlight_) {
         renderDirty_ = true;
         pendingTrackProgress_ = pendingTrackProgress_ || trackProgress;
-        // Cooperatively cancel whatever's currently rendering (same
-        // mechanism RenderDialog's Cancel button uses) instead of just
-        // queuing behind it - the worker's Renderer::render() checks
-        // cancelRequested every sub-batch and unwinds early, so
-        // onRenderFinished() fires promptly and, seeing renderDirty_, kicks
-        // off this newer request immediately rather than after the
-        // stale one runs to completion.
-        if (progress_) progress_->cancelRequested.store(true, std::memory_order_relaxed);
-        statusBar()->showMessage("Cancelling preview render...");
+        // Only a tracked render (a quality change - possibly slow) is
+        // cancelled, or any render when the new request is itself tracked
+        // (the in-flight one is then at the wrong density). An ordinary
+        // preview is left to finish and is shown (see onRenderFinished()):
+        // cancelling it on every mouse-move meant a continuous drag could
+        // show no frame at all until the mouse paused.
+        if ((inFlightTracked_ || trackProgress) && progress_) {
+            progress_->cancelRequested.store(true, std::memory_order_relaxed);
+            statusBar()->showMessage("Cancelling preview render...");
+        }
         return;
     }
     renderInFlight_ = true;
+    inFlightTracked_ = trackProgress;
     statusBar()->showMessage("Rendering...");
 
     // Preview clone, not flame_ itself - see this header's class comment
@@ -938,16 +940,13 @@ void EditorWindow::onProgressTick() {
 
 void EditorWindow::onRenderFinished(QImage image, quint64 pointsGenerated, quint64 pointsAccepted) {
     progressTimer_->stop();
+    const bool wasCancelled = progress_ && progress_->cancelRequested.load(std::memory_order_relaxed);
     progress_.reset();
     renderInFlight_ = false;
 
-    if (renderDirty_) {
-        // A newer render was requested (and this one cooperatively
-        // cancelled, if it hadn't already finished on its own - see
-        // requestRender()'s doc comment) while this one was in flight, so
-        // `image` is stale or only partially rendered - skip displaying it
-        // and go straight to the render that's actually still wanted,
-        // rather than flashing a half-finished preview first.
+    if (wasCancelled && renderDirty_) {
+        // Superseded and stopped early (see requestRender()) - the partial
+        // image is stale, so skip it and go straight to the wanted render.
         renderDirty_ = false;
         const bool trackProgress = pendingTrackProgress_;
         pendingTrackProgress_ = false;
@@ -956,6 +955,16 @@ void EditorWindow::onRenderFinished(QImage image, quint64 pointsGenerated, quint
     }
 
     canvas_->setBackgroundImage(image);
+
+    if (renderDirty_) {
+        // A completed preview of a slightly older state - shown above so a
+        // continuous drag keeps updating - then the newest state renders.
+        renderDirty_ = false;
+        const bool trackProgress = pendingTrackProgress_;
+        pendingTrackProgress_ = false;
+        requestRender(trackProgress);
+        return;
+    }
 
     const double acceptedPct =
         pointsGenerated > 0 ? 100.0 * static_cast<double>(pointsAccepted) / static_cast<double>(pointsGenerated) : 0.0;

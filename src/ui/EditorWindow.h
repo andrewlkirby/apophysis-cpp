@@ -212,14 +212,17 @@ private slots:
     void onRightPanelTabChanged(int index);
 
 private:
-    // Every call gets a fresh, cancellable RenderProgress token (progress_) -
-    // if a render is already in flight, this cancels *that* one (via its
-    // token's cancelRequested - the same cooperative mechanism RenderDialog's
-    // Cancel button uses) instead of just queuing behind it, so e.g. quickly
-    // correcting the quality-dropdown from a too-large value doesn't have to
-    // wait for the too-large render to actually finish first: the in-flight
-    // render unwinds early, onRenderFinished() sees renderDirty_ and fires
-    // the corrected render immediately. `trackProgress` additionally requests
+    // Every call gets a fresh, cancellable RenderProgress token (progress_).
+    // A request arriving while a render is in flight is coalesced
+    // (renderDirty_). If the in-flight render is a tracked one, or the new
+    // request is, the in-flight render is cancelled (via its token's
+    // cancelRequested - the same cooperative mechanism RenderDialog's
+    // Cancel button uses), so e.g. quickly correcting the quality-dropdown
+    // from a too-large value doesn't have to wait for the too-large render
+    // to finish first. An ordinary untracked preview (triangle drag, live
+    // property edit...) is instead left to finish and is displayed before
+    // the newest state renders, so a continuous drag keeps showing frames
+    // instead of every mouse-move cancelling the previous one. `trackProgress` additionally requests
     // a progress_/progressTimer_-driven status-bar readout (see
     // renderRequested()'s doc comment for which callers should pass true) -
     // defaulted false so every existing call site (triangle drags via
@@ -343,6 +346,9 @@ private:
     // the retry requestRender() fires from onRenderFinished() once the
     // in-flight render completes - see requestRender()'s doc comment.
     bool pendingTrackProgress_ = false;
+    // Whether the render in flight was started with trackProgress=true -
+    // decides whether a newer request cancels it (see requestRender()).
+    bool inFlightTracked_ = false;
 
     // The in-flight render's cancellation/progress token - populated for
     // *every* render now (not just requestRender(true) ones), so any render

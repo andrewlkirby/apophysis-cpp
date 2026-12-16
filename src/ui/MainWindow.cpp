@@ -28,6 +28,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPointer>
+#include <QProgressBar>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -378,6 +379,24 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     progressTimer_ = new QTimer(this);
     progressTimer_->setInterval(150);
     connect(progressTimer_, &QTimer::timeout, this, &MainWindow::onProgressTick);
+
+    progressBar_ = new QProgressBar(statusBar());
+    progressBar_->setObjectName("previewProgressBar");
+    progressBar_->setRange(0, 100);
+    progressBar_->setFixedWidth(160);
+    progressBar_->setMaximumHeight(16);
+    progressBar_->setTextVisible(true);
+    progressBar_->hide();
+    statusBar()->addPermanentWidget(progressBar_);
+
+    // See settleRenderTimer_'s doc comment in MainWindow.h.
+    settleRenderTimer_ = new QTimer(this);
+    settleRenderTimer_->setSingleShot(true);
+    settleRenderTimer_->setInterval(250);
+    connect(settleRenderTimer_, &QTimer::timeout, this, [this] {
+        if (selectedIndex_ < 0 || selectedIndex_ >= static_cast<int>(flames_.size())) return;
+        startRender(flames_[static_cast<size_t>(selectedIndex_)]);
+    });
 
     // RenderWorker lives on its own thread so a slow render never blocks
     // the UI event loop (see RenderWorker.h). Both are parented to `this`
@@ -736,27 +755,39 @@ void MainWindow::onRedo() {
 void MainWindow::startRender(std::shared_ptr<apo::Flame> flame) { requestRender(flame, /*cameraPreview=*/false); }
 
 void MainWindow::requestRender(std::shared_ptr<apo::Flame> flame, bool cameraPreview) {
+    // Any explicit request supersedes a pending settle-timer full render
+    // (a full request is that render; a preview means the camera moved
+    // again and the timer will be restarted when it settles).
+    settleRenderTimer_->stop();
+
     if (renderInFlight_) {
         renderDirty_ = true;
         pendingCameraPreview_ = cameraPreview;
+        // Superseded full-quality render: stop it now rather than waiting
+        // for it to finish (see this function's doc comment in MainWindow.h).
+        if (!inFlightCameraPreview_ && progress_) {
+            progress_->cancelRequested.store(true, std::memory_order_relaxed);
+        }
         return;
     }
     renderInFlight_ = true;
+    inFlightCameraPreview_ = cameraPreview;
     statusBar()->showMessage("Rendering...");
 
+    // Every render gets a cancellable token; only the full-quality path
+    // drives the progress readout (previews are too quick for it to mean
+    // anything other than flicker).
+    progress_ = std::make_unique<apo::RenderProgress>();
+
     if (!cameraPreview) {
-        // Plan's P2.5 - only the full-quality path gets a progress token;
-        // see MainWindow.h's renderRequested doc comment for why the
-        // cheap reduced-quality camera-preview path deliberately doesn't.
-        progress_ = std::make_unique<apo::RenderProgress>();
         elapsedTimer_.start();
         progressTimer_->start();
         emit renderRequested(flame, /*seed=*/1, progress_.get());
         return;
     }
 
-    progress_.reset();
     progressTimer_->stop();
+    progressBar_->hide();
 
     // Reduced-quality preview clone - see requestCameraPreviewRender()'s
     // doc comment. Fits the clone to previewLabel_'s own available space
@@ -771,7 +802,7 @@ void MainWindow::requestRender(std::shared_ptr<apo::Flame> flame, bool cameraPre
     previewFlame->sampleDensity = AppSettings::previewSampleDensity();
 
     std::shared_ptr<const apo::Flame> shared(std::move(previewFlame));
-    emit renderRequested(shared, /*seed=*/1, nullptr);
+    emit renderRequested(shared, /*seed=*/1, progress_.get());
 }
 
 void MainWindow::requestCameraPreviewRender() {
@@ -798,7 +829,12 @@ void MainWindow::onCameraChangeFinished() {
     hasPendingCameraUndo_ = false;
     pendingCameraUndoBefore_.reset();
 
-    startRender(flames_[static_cast<size_t>(selectedIndex_)]);
+    // Deferred rather than immediate: a wheel scroll fires this once per
+    // notch, and a full-size render per notch is what made scrolling stall.
+    // The preview render cameraChanged() already requested shows the new
+    // framing right away; the full-quality one follows once the camera has
+    // been still for settleRenderTimer_'s interval.
+    settleRenderTimer_->start();
 }
 
 void MainWindow::onProgressTick() {
@@ -816,6 +852,8 @@ void MainWindow::onProgressTick() {
     // guessed.
     const double remainingSec = prog > 0.0 ? (elapsedSec / prog - elapsedSec) : 0.0;
 
+    progressBar_->setValue(percent);
+    progressBar_->show();
     statusBar()->showMessage(QString("Rendering... %1% (%2s elapsed, ~%3s remaining)")
                                   .arg(percent)
                                   .arg(elapsedSec, 0, 'f', 1)
@@ -824,7 +862,21 @@ void MainWindow::onProgressTick() {
 
 void MainWindow::onRenderFinished(QImage image, quint64 pointsGenerated, quint64 pointsAccepted) {
     progressTimer_->stop();
+    progressBar_->hide();
+    const bool wasCancelled = progress_ && progress_->cancelRequested.load(std::memory_order_relaxed);
     progress_.reset();
+    renderInFlight_ = false;
+
+    if (wasCancelled && renderDirty_) {
+        // A superseded full-quality render, stopped early - its partial
+        // image is stale, so go straight to the render that's wanted now
+        // instead of flashing it.
+        renderDirty_ = false;
+        if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(flames_.size())) {
+            requestRender(flames_[static_cast<size_t>(selectedIndex_)], pendingCameraPreview_);
+        }
+        return;
+    }
 
     currentImage_ = image;
     previewLabel_->setRenderedImageSize(image.size());
@@ -838,7 +890,6 @@ void MainWindow::onRenderFinished(QImage image, quint64 pointsGenerated, quint64
                                   .arg(pointsGenerated)
                                   .arg(acceptedPct, 0, 'f', 1));
 
-    renderInFlight_ = false;
     if (renderDirty_) {
         renderDirty_ = false;
         if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(flames_.size())) {

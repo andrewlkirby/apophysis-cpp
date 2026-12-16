@@ -22,6 +22,7 @@ class QCloseEvent;
 class QDragEnterEvent;
 class QDropEvent;
 class QComboBox;
+class QProgressBar;
 
 namespace apo::ui {
 
@@ -117,11 +118,11 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 signals:
-    // `progress` is non-null only for the full-quality preview render a
-    // fresh selection or a settled camera gesture triggers (plan's P2.5) -
-    // null for the cheap reduced-quality renders a continuous camera drag
-    // fires on every mouse-move, which are fast enough that a progress
-    // readout would just flicker uselessly. Owned by this window
+    // `progress` is always non-null, so any render can be cancelled when a
+    // newer one supersedes it; only the full-quality preview render (a fresh
+    // selection or a settled camera gesture - plan's P2.5) drives the
+    // progress readout, not the cheap reduced-quality renders a camera drag
+    // fires on every mouse-move. Owned by this window
     // (progress_ below), not the receiver - see RenderWorker::renderFull's
     // identical ownership contract for the same kind of pointer.
     void renderRequested(std::shared_ptr<const apo::Flame> flame, quint64 seed, apo::RenderProgress* progress);
@@ -268,6 +269,14 @@ private:
     // already running is coalesced (renderDirty_) and re-issued - always
     // against whatever is selected *now*, not a stale captured pointer -
     // once the in-flight one completes (see onRenderFinished()).
+    //
+    // Every render gets a cancellable RenderProgress token. A new request
+    // arriving while a *full-quality* render is in flight cancels it (it is
+    // about to be superseded anyway, and it renders at the flame's own size
+    // and density, so letting it run to completion is what used to stall
+    // every wheel notch/drag behind it). A cheap camera-preview render in
+    // flight is left to finish and is displayed, so a continuous drag keeps
+    // getting visible frames rather than starving.
     void requestRender(std::shared_ptr<apo::Flame> flame, bool cameraPreview);
     // Builds a scaled-down, reduced-sampleDensity clone of the currently
     // selected flame (same "clone, adjustScale, override sampleDensity"
@@ -384,6 +393,18 @@ private:
     bool renderInFlight_ = false;
     bool renderDirty_ = false;
     bool pendingCameraPreview_ = false;
+    // Whether the render currently in flight is a reduced-quality camera
+    // preview (vs. a full-quality one) - decides whether a newer request
+    // cancels it, and whether onProgressTick() reports on it.
+    bool inFlightCameraPreview_ = false;
+    // Debounces the full-quality re-render after a camera gesture settles:
+    // each wheel notch is its own "finished" gesture, so without this a
+    // burst of scrolling queued one full-size render per notch. Restarted on
+    // every notch/drag step; fires once the camera has been still briefly.
+    QTimer* settleRenderTimer_ = nullptr;
+    // Status-bar progress bar for full-quality preview renders, shown once
+    // a render has run long enough for a progress tick to land.
+    QProgressBar* progressBar_ = nullptr;
 
     // onProgressTick()'s state - only ever populated for a full-quality
     // (non-cameraPreview) render; null/stopped otherwise. Same trio
